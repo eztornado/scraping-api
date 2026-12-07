@@ -1,0 +1,204 @@
+# ==============================================================================
+# scraping-api — pila completa para Coolify (Docker Compose)
+#
+#   api        → API REST Larust/Rust (imagen construida de este repo)
+#   worker     → mismo binario con `queue:work` (procesa scrape_jobs)
+#   db         → MariaDB con las tablas propias (api_keys, scrape_jobs)
+#   firecrawl  → motor de scraping self-hosted (imagen precompilada, SIN
+#                puerto publicado: solo red interna)
+#   playwright-service, redis, rabbitmq, nuq-postgres → dependencias del motor
+#
+# Variables (definirlas en Coolify o en .env junto a este fichero):
+#   APP_URL            URL pública del servicio (para check_url de los jobs)
+#   FIRECRAWL_API_KEY  clave Bearer compartida api/worker ↔ firecrawl (OBLIGATORIA)
+#   DB_PASSWORD        contraseña de MariaDB
+# Ver .env.example para el listado completo.
+# ==============================================================================
+
+x-api-common: &api-common
+  build:
+    context: .
+    dockerfile: Dockerfile
+  environment: &api-env
+    APP_NAME: ${APP_NAME:-Scraping API}
+    APP_ENV: ${APP_ENV:-production}
+    APP_URL: ${APP_URL:-http://localhost:8000}
+    APP_PORT: 8000
+    APP_HOST: 0.0.0.0
+    LOG_LEVEL: ${LOG_LEVEL:-info}
+    LOG_CHANNEL: ${LOG_CHANNEL:-stdout}
+    # --- Base de datos (servicio `db` de esta pila) ---
+    DB_CONNECTION: mysql
+    DB_HOST: db
+    DB_PORT: 3306
+    DB_DATABASE: ${DB_DATABASE:-scraping}
+    DB_USERNAME: ${DB_USERNAME:-scraping}
+    DB_PASSWORD: ${DB_PASSWORD:-scraping}
+    # --- Motor Firecrawl (servicio interno `firecrawl`) ---
+    FIRECRAWL_API_URL: http://firecrawl:3002
+    FIRECRAWL_API_KEY: ${FIRECRAWL_API_KEY:?FIRECRAWL_API_KEY es obligatoria (openssl rand -hex 24)}
+    FIRECRAWL_TIMEOUT_SECS: ${FIRECRAWL_TIMEOUT_SECS:-300}
+    FIRECRAWL_CRAWL_POLL_INTERVAL_SECS: ${FIRECRAWL_CRAWL_POLL_INTERVAL_SECS:-3}
+    FIRECRAWL_CRAWL_POLL_MAX_SECS: ${FIRECRAWL_CRAWL_POLL_MAX_SECS:-1800}
+    # --- Worker ---
+    WORKER_POLL_SECS: ${WORKER_POLL_SECS:-3}
+    WORKER_RETRY_AFTER_SECS: ${WORKER_RETRY_AFTER_SECS:-90}
+    WORKER_STALE_PROCESSING_SECS: ${WORKER_STALE_PROCESSING_SECS:-900}
+    WORKER_MAX_DOCS: ${WORKER_MAX_DOCS:-500}
+    API_DEFAULT_RATE_LIMIT: ${API_DEFAULT_RATE_LIMIT:-60}
+  restart: unless-stopped
+  networks:
+    - backend
+
+services:
+  api:
+    <<: *api-common
+    ports:
+      - "${APP_PORT:-8000}:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+      firecrawl:
+        condition: service_started
+
+  worker:
+    <<: *api-common
+    command: ["/app/scraping-api", "queue:work"]
+    depends_on:
+      db:
+        condition: service_healthy
+      firecrawl:
+        condition: service_started
+
+  db:
+    image: mariadb:11
+    environment:
+      MARIADB_DATABASE: ${DB_DATABASE:-scraping}
+      MARIADB_USER: ${DB_USERNAME:-scraping}
+      MARIADB_PASSWORD: ${DB_PASSWORD:-scraping}
+      MARIADB_ROOT_PASSWORD: ${DB_PASSWORD:-scraping}
+    volumes:
+      - db_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    networks:
+      - backend
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Motor Firecrawl self-hosted (API v1 en :3002, red interna). Imagen
+  # precompilada (sin builds locales) fijada a la última con tags publicados.
+  # ---------------------------------------------------------------------------
+  firecrawl:
+    image: ghcr.io/firecrawl/firecrawl:2.10.19
+    command: ["node", "dist/src/harness.js", "--start-docker"]
+    environment:
+      HOST: 0.0.0.0
+      PORT: 3002
+      WORKER_PORT: 3005
+      ENV: local
+      # Autenticación del motor: clave estática compartida con api/worker.
+      USE_DB_AUTHENTICATION: "false"
+      TEST_API_KEY: ${FIRECRAWL_API_KEY:?FIRECRAWL_API_KEY es obligatoria (openssl rand -hex 24)}
+      # Cola interna del motor (NuQ sobre Postgres) y Redis.
+      REDIS_URL: redis://redis:6379
+      REDIS_RATE_LIMIT_URL: redis://redis:6379
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${NUQ_POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: postgres
+      POSTGRES_HOST: nuq-postgres
+      POSTGRES_PORT: 5432
+      NUQ_RABBITMQ_URL: amqp://rabbitmq:5672
+      # Navegador real para páginas con JS.
+      PLAYWRIGHT_MICROSERVICE_URL: http://playwright-service:3000/scrape
+      # Concurrencia del motor.
+      NUM_WORKERS_PER_QUEUE: ${NUM_WORKERS_PER_QUEUE:-8}
+      CRAWL_CONCURRENT_REQUESTS: ${CRAWL_CONCURRENT_REQUESTS:-10}
+      MAX_CONCURRENT_JOBS: ${MAX_CONCURRENT_JOBS:-5}
+      BROWSER_POOL_SIZE: ${BROWSER_POOL_SIZE:-5}
+      LOGGING_LEVEL: ${FIRECRAWL_LOGGING_LEVEL:-info}
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+    depends_on:
+      redis:
+        condition: service_started
+      playwright-service:
+        condition: service_started
+      rabbitmq:
+        condition: service_healthy
+      nuq-postgres:
+        condition: service_healthy
+    networks:
+      - backend
+    restart: unless-stopped
+
+  playwright-service:
+    image: ghcr.io/firecrawl/playwright-service:latest
+    environment:
+      PORT: 3000
+      PROXY_SERVER: ${PROXY_SERVER:-}
+      PROXY_USERNAME: ${PROXY_USERNAME:-}
+      PROXY_PASSWORD: ${PROXY_PASSWORD:-}
+      BLOCK_MEDIA: ${BLOCK_MEDIA:-true}
+      MAX_CONCURRENT_PAGES: ${CRAWL_CONCURRENT_REQUESTS:-10}
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp/.cache:noexec,nosuid,size=1g
+    networks:
+      - backend
+    restart: unless-stopped
+
+  redis:
+    image: redis:alpine
+    command: redis-server --bind 0.0.0.0
+    networks:
+      - backend
+    restart: unless-stopped
+
+  rabbitmq:
+    image: rabbitmq:3-management
+    command: rabbitmq-server
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_running"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - backend
+    restart: unless-stopped
+
+  nuq-postgres:
+    image: ghcr.io/firecrawl/nuq-postgres:latest
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${NUQ_POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: postgres
+    volumes:
+      - nuq_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - backend
+    restart: unless-stopped
+
+networks:
+  backend:
+    driver: bridge
+
+volumes:
+  db_data:
+  nuq_pg_data:

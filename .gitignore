@@ -1,0 +1,9 @@
+/target
+.env
+database/*.sqlite
+database/*.sqlite-wal
+database/*.sqlite-shm
+storage/logs/*
+!storage/logs/.gitkeep
+.idea
+.vscode
