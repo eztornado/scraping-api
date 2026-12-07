@@ -135,11 +135,22 @@ impl Client {
         if res.get("success").and_then(Value::as_bool) != Some(true) {
             return Err(engine_error(engine_message(&res)));
         }
+        // El motor envuelve los payloads de /v1/* en `data` (igual que scrape
+        // y crawl): se lee `data.links` y, por compatibilidad, `links` en la
+        // raíz. Sin lista de enlaces NO se devuelve vacío silencioso: es un
+        // fallo del motor y el worker debe reintentarlo.
         let links = res
-            .get("links")
+            .get("data")
+            .and_then(|data| data.get("links"))
+            .or_else(|| res.get("links"))
             .and_then(Value::as_array)
             .cloned()
-            .unwrap_or_default();
+            .ok_or_else(|| {
+                engine_error(format!(
+                    "respuesta map sin lista de enlaces: {}",
+                    engine_message(&res)
+                ))
+            })?;
         Ok(links)
     }
 

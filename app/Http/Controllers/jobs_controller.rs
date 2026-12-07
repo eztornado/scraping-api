@@ -89,7 +89,7 @@ impl JobsController {
             )));
         }
         let now = db::now_unix();
-        db::execute(
+        let updated = db::execute(
             "UPDATE scrape_jobs SET status = 'cancelled', finished_at = ?, updated_at = ? \
              WHERE id = ? AND status = 'queued'",
             &[
@@ -99,6 +99,13 @@ impl JobsController {
             ],
         )
         .await?;
+        if updated == 0 {
+            // Un worker reclamó el job en la ventana entre la lectura y el
+            // UPDATE: ya no es cancelable.
+            return Err(ApiError::conflict(
+                "El job dejó de estar encolado mientras se cancelaba (un worker lo reclamó)",
+            ));
+        }
         logging::log_info(
             "Job cancelado",
             json!({ "job_id": job_id, "key_id": key.id }),

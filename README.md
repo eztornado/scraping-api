@@ -26,7 +26,10 @@ scraping es **Firecrawl self-hosted** (dockerizado, solo red interna).
   Firecrawl, **normaliza el resultado** al formato estándar y guarda la fila
   `completed` (con reintentos con backoff hasta `max_tries`).
 * Los jobs `processing` huérfanos (worker caído) se reencolan tras
-  `WORKER_STALE_PROCESSING_SECS`.
+  `WORKER_STALE_PROCESSING_SECS` solo si les quedan intentos (medidos sobre
+  el claim en `reserved_at`); con los intentos agotados pasan a `failed`.
+  Los UPDATEs de resultado exigen el claim activo: un worker que perdió el
+  claim descarta su resultado y no dispara webhook (sin doble ejecución).
 * Si la orden trae `webhook_url`, el worker hace POST del resumen al terminar.
 
 ## Respuesta estandarizada
@@ -76,7 +79,7 @@ credits_used}` y `documents` contiene una página por elemento. Para `map`,
 | GET | `/api/jobs/{job_id}` | `X-API-Key` | Estado + resultado estandarizado |
 | DELETE | `/api/jobs/{job_id}` | `X-API-Key` | Cancelar un job encolado (409 si no está `queued`) |
 | GET | `/api/me` | `X-API-Key` | Datos y uso de la clave llamante |
-| GET | `/api/health` | pública | BD, motor y cola (200/503) |
+| GET | `/api/health` | pública | BD, motor y cola (200/503), cacheada `HEALTH_CACHE_SECS` |
 | GET | `/up` | pública | Sonda HTML del framework |
 
 Cuerpo de creación de una orden:
@@ -95,6 +98,11 @@ Cuerpo de creación de una orden:
   scrape van dentro de `scrapeOptions`). Claves desconocidas se descartan.
 * `formats` válidos: `markdown`, `html`, `rawHtml`, `links`, `screenshot`,
   `screenshot@fullPage`. Por defecto: `["markdown", "links"]`.
+* `url` y `webhook_url` deben ser http(s) PÚBLICOS (anti-SSRF): se rechaza
+  `localhost`, hosts internos (`.local`, `.internal`, `.svc`, …), nombres sin
+  punto (servicios de la red docker) e IPs privadas/reservadas
+  (loopback, `10/8`, `172.16/12`, `192.168/16`, `169.254/16`, CGNAT, IPv6
+  ULA/link-local). 422 si no cumplen.
 * Respuesta inmediata (200): `data = {job_id, type, status: "queued", url,
   check_url}`.
 

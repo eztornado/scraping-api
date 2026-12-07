@@ -21,4 +21,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          gh pr merge "$PR_NUMBER" --squash --auto || gh pr merge "$PR_NUMBER" --squash
+          gh pr merge "$PR_NUMBER" --squash --auto
+          # Solo --auto: si un check requerido no está en verde, el merge
+          # espera; ningún fallback fuerza el squash saltándose la protección
+          # de rama.

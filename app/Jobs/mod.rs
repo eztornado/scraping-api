@@ -7,7 +7,12 @@
 //! - reintento con backoff (`WORKER_RETRY_AFTER_SECS`) hasta `max_tries`
 //!   (columna por job); agotados → `failed` conservando `last_error`.
 //! - los jobs 'processing' sin terminar tras `WORKER_STALE_PROCESSING_SECS`
-//!   se consideran huérfanos (worker caído) y se reencolan.
+//!   (medidos sobre `reserved_at`) se consideran huérfanos (worker caído):
+//!   se reencolan solo si les quedan intentos; agotados → `failed`.
+//! - propiedad del claim: todo UPDATE de resultado exige
+//!   `status = 'processing' AND reserved_at = <claim>`; un worker que perdió
+//!   el claim (su job fue reencolado y reclamado por otro) descarta su
+//!   resultado y no dispara webhook.
 //! - los completados SE CONSERVAN con `finished_at` (la fila es el objeto de
 //!   dominio con su resultado, no solo evidencia de cola).
 //! - webhook opcional: si la orden trae `webhook_url`, al terminar (completed
@@ -26,12 +31,20 @@ pub fn poll_secs() -> u64 {
 }
 
 /// Ejecuta UN ciclo del worker. Ok(true) si procesó un job.
+///
+/// Propiedad del claim: `reserved_at` se fija en el claim y no se reescribe
+/// durante la ejecución; TODOS los UPDATEs de resultado van condicionados a
+/// `status = 'processing' AND reserved_at = ?`. Si el sweeper reencoló el job
+/// (worker lento/cortado) y otro worker lo reclamó, el claim antiguo afecta 0
+/// filas: su resultado se descarta y NO dispara webhook (evita doble
+/// ejecución efectiva y webhooks duplicados).
 pub async fn run_once() -> ApiResult<bool> {
     requeue_stale().await?;
     let Some(row) = claim_job().await? else {
         return Ok(false);
     };
     let id = row.get("id").and_then(Value::as_i64).unwrap_or(0);
+    let claim = row.get("reserved_at").and_then(Value::as_i64).unwrap_or(0);
     let job_id = row
         .get("job_id")
         .and_then(Value::as_str)
@@ -56,49 +69,80 @@ pub async fn run_once() -> ApiResult<bool> {
                 .and_then(Value::as_array)
                 .map(|a| a.len() as i64)
                 .unwrap_or(0);
-            db::execute(
+            let updated = db::execute(
                 "UPDATE scrape_jobs SET status = 'completed', result = ?, documents_count = ?, \
-                 error = NULL, finished_at = ?, reserved_at = NULL, updated_at = ? WHERE id = ?",
+                 error = NULL, finished_at = ?, reserved_at = NULL, updated_at = ? \
+                 WHERE id = ? AND status = 'processing' AND reserved_at = ?",
                 &[
                     json!(result_value.to_string()),
                     json!(documents_count),
                     json!(now),
                     json!(now),
                     json!(id),
+                    json!(claim),
                 ],
             )
             .await?;
+            if updated == 0 {
+                tracing::warn!(
+                    job_id = %job_id, job_type = %job_type,
+                    "Claim perdido tras ejecutar: el job fue reencolado; resultado descartado"
+                );
+                return Ok(true);
+            }
             tracing::info!(job_id = %job_id, job_type = %job_type, "Job completado");
             notify_webhook(&row, "job.completed", None).await;
         }
         Err(err) => {
             if attempts >= max_tries {
+                let updated = db::execute(
+                    "UPDATE scrape_jobs SET status = 'failed', error = ?, \
+                     finished_at = ?, reserved_at = NULL, updated_at = ? \
+                     WHERE id = ? AND status = 'processing' AND reserved_at = ?",
+                    &[json!(err), json!(now), json!(now), json!(id), json!(claim)],
+                )
+                .await?;
+                if updated == 0 {
+                    tracing::warn!(
+                        job_id = %job_id, job_type = %job_type,
+                        "Claim perdido tras fallar: el job fue reencolado; error descartado"
+                    );
+                    return Ok(true);
+                }
                 tracing::error!(
                     job_id = %job_id, job_type = %job_type, attempts, max_tries,
                     error = %err, "Job agotó reintentos → failed"
                 );
-                db::execute(
-                    "UPDATE scrape_jobs SET status = 'failed', error = ?, \
-                     finished_at = ?, reserved_at = NULL, updated_at = ? WHERE id = ?",
-                    &[json!(err), json!(now), json!(now), json!(id)],
-                )
-                .await?;
                 notify_webhook(&row, "job.failed", Some(&err)).await;
             } else {
                 let retry_after = config()["worker_retry_after_secs"]
                     .as_i64()
                     .unwrap_or(90)
                     .max(1);
+                let updated = db::execute(
+                    "UPDATE scrape_jobs SET status = 'queued', reserved_at = NULL, \
+                     available_at = ?, error = ?, updated_at = ? \
+                     WHERE id = ? AND status = 'processing' AND reserved_at = ?",
+                    &[
+                        json!(now + retry_after),
+                        json!(err),
+                        json!(now),
+                        json!(id),
+                        json!(claim),
+                    ],
+                )
+                .await?;
+                if updated == 0 {
+                    tracing::warn!(
+                        job_id = %job_id, job_type = %job_type,
+                        "Claim perdido tras fallar: el job fue reencolado; release omitido"
+                    );
+                    return Ok(true);
+                }
                 tracing::warn!(
                     job_id = %job_id, job_type = %job_type, attempts, max_tries,
                     retry_after, error = %err, "Job falló → release con backoff"
                 );
-                db::execute(
-                    "UPDATE scrape_jobs SET status = 'queued', reserved_at = NULL, \
-                     available_at = ?, error = ?, updated_at = ? WHERE id = ?",
-                    &[json!(now + retry_after), json!(err), json!(now), json!(id)],
-                )
-                .await?;
             }
         }
     }
@@ -157,19 +201,68 @@ async fn claim_job() -> ApiResult<Option<RowMap>> {
 }
 
 /// Reencola jobs 'processing' huérfanos: un worker cayó a mitad de ejecución y
-/// nadie liberará la fila; tras WORKER_STALE_PROCESSING_SECS vuelve a 'queued'
-/// (los attempts se conservan: se agotarán si el fallo es persistente).
+/// nadie liberará la fila. La frescura se mide sobre `reserved_at` (fijado en
+/// el claim y NO reescrito durante la ejecución — `started_at` sí se reescribe
+/// en cada claim y marcaría como huérfano un job largo pero vivo). Con
+/// intentos disponibles vuelve a 'queued' (tope `attempts < max_tries`: un
+/// job agotado NUNCA se reencola); agotados pasan a 'failed' definitivo con
+/// webhook. Ambos UPDATEs van condicionados al claim para no tocar una fila
+/// que otro worker haya reclamado mientras decidíamos.
 async fn requeue_stale() -> ApiResult<()> {
     let now = db::now_unix();
     let stale_secs = config()["worker_stale_processing_secs"]
         .as_i64()
         .unwrap_or(900)
         .max(1);
+    let stale_before = now - stale_secs;
+
+    // 1) Huérfanos con reintentos agotados → failed definitivo.
+    let exhausted = db::select(
+        "SELECT * FROM scrape_jobs \
+         WHERE status = 'processing' AND reserved_at IS NOT NULL AND reserved_at < ? \
+         AND attempts >= max_tries",
+        &[json!(stale_before)],
+    )
+    .await?;
+    for row in &exhausted {
+        let id = row.get("id").and_then(Value::as_i64).unwrap_or(0);
+        let claim = row.get("reserved_at").and_then(Value::as_i64).unwrap_or(0);
+        let job_id = row
+            .get("job_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let err = "El worker murió durante la ejecución y el job agotó sus reintentos".to_string();
+        let updated = db::execute(
+            "UPDATE scrape_jobs SET status = 'failed', error = ?, finished_at = ?, \
+             reserved_at = NULL, updated_at = ? \
+             WHERE id = ? AND status = 'processing' AND reserved_at = ?",
+            &[
+                json!(err.clone()),
+                json!(now),
+                json!(now),
+                json!(id),
+                json!(claim),
+            ],
+        )
+        .await?;
+        if updated > 0 {
+            tracing::error!(
+                job_id = %job_id, stale_secs,
+                "Job 'processing' huérfano agotó reintentos → failed"
+            );
+            notify_webhook(row, "job.failed", Some(&err)).await;
+        }
+    }
+
+    // 2) Huérfanos con intentos disponibles → reencolar (los attempts se
+    //    conservan: se agotarán si el fallo es persistente).
     let requeued = db::execute(
         "UPDATE scrape_jobs SET status = 'queued', reserved_at = NULL, \
          available_at = ?, updated_at = ? \
-         WHERE status = 'processing' AND started_at IS NOT NULL AND started_at < ?",
-        &[json!(now), json!(now), json!(now - stale_secs)],
+         WHERE status = 'processing' AND reserved_at IS NOT NULL AND reserved_at < ? \
+         AND attempts < max_tries",
+        &[json!(now), json!(now), json!(stale_before)],
     )
     .await?;
     if requeued > 0 {

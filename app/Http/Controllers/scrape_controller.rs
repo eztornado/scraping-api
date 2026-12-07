@@ -144,9 +144,42 @@ async fn create_job(key: ApiKey, input: Input, job_type: &str) -> ApiResult<Resp
     ))
 }
 
-/// Valida una URL http(s) con host. Sin dependencias extra: el motor rechaza
-/// lo que se nos escape (el job acabará `failed` con su mensaje).
+/// Valida una URL http(s) con host PÚBLICO. Anti-SSRF: el mismo validador se
+/// aplica a `url` y a `webhook_url` (el worker los alcanza desde la red
+/// interna), así que localhost, nombres de servicios internos, hosts sin
+/// punto y rangos IP privados/reservados se rechazan encolar.
 pub fn validate_url(raw: &str) -> Result<(), String> {
+    /// IP no alcanzable desde fuera: privada, loopback, link-local, CGNAT,
+    /// benchmarking, documentación, multicast, reservada o mapeada a IPv4.
+    fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
+        match ip {
+            std::net::IpAddr::V4(v4) => {
+                let o = v4.octets();
+                v4.is_private()
+                    || v4.is_loopback()
+                    || v4.is_link_local()
+                    || v4.is_broadcast()
+                    || v4.is_documentation()
+                    || v4.is_unspecified()
+                    || v4.is_multicast()
+                    || o[0] == 0
+                    || (o[0] == 100 && (o[1] & 0xc0) == 64)
+                    || (o[0] == 198 && (o[1] & 0xfe) == 18)
+                    || o[0] >= 240
+            }
+            std::net::IpAddr::V6(v6) => {
+                let s = v6.segments();
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || (s[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
+                    || (s[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+                    || (s[0] & 0xffc0) == 0xfec0 // site-local deprecated fec0::/10
+                    || v6.to_ipv4().is_some_and(|v4| is_blocked_ip(std::net::IpAddr::V4(v4)))
+            }
+        }
+    }
+
     let raw = raw.trim();
     let Some(rest) = raw
         .strip_prefix("https://")
@@ -154,21 +187,55 @@ pub fn validate_url(raw: &str) -> Result<(), String> {
     else {
         return Err("La url debe usar el esquema http:// o https://".into());
     };
-    let host = rest
+    let host_part = rest
         .split(['/', '?', '#'])
         .next()
         .unwrap_or_default()
         .split('@')
         .next_back()
         .unwrap_or_default();
+    // IPv6 entre corchetes, con puerto o desnudo; si no, host[:puerto].
+    let host = if let Some(rest) = host_part.strip_prefix('[') {
+        rest.split(']').next().unwrap_or_default()
+    } else if host_part.matches(':').count() > 1 {
+        host_part // IPv6 desnudo (varios ':')
+    } else {
+        host_part.split(':').next().unwrap_or_default()
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
     if host.is_empty() {
         return Err("La url no tiene host".into());
     }
-    if host.contains([' ', '\t', '\n']) {
+    if host.chars().any(char::is_whitespace) {
         return Err("La url contiene espacios".into());
     }
-    // Rechazar IPs/hosts obviamente inválidos sin sobrecargar: localhost y
-    // rangos internos se dejan decidir al motor (SSRF lo gestiona firecrawl).
+    // Hosts internos por nombre: localhost, servicios del compose, DNS de
+    // Kubernetes, mDNS y sufijos .internal — un nombre de una sola etiqueta
+    // (p. ej. `firecrawl`, `mariadb`) también queda fuera por no tener punto.
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.ends_with(".localdomain")
+        || host.ends_with(".svc")
+        || host.ends_with(".cluster.local")
+        || host.ends_with(".home.arpa")
+    {
+        return Err("La url no puede apuntar a un host interno".into());
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if is_blocked_ip(ip) {
+            return Err("La url no puede apuntar a una IP interna".into());
+        }
+    } else if !host.contains('.')
+        || host
+            .split('.')
+            .all(|part| part.chars().all(|c| c.is_ascii_digit()))
+    {
+        // Sin punto resuelve vía /etc/hosts o search-domain (SSRF ciego); con
+        // solo dígitos son IPs en notación decimal/octal no estándar.
+        return Err("La url no puede apuntar a un host interno".into());
+    }
     Ok(())
 }
 
@@ -181,6 +248,8 @@ mod tests {
         assert!(validate_url("https://example.com").is_ok());
         assert!(validate_url("http://example.com/a/b?x=1#f").is_ok());
         assert!(validate_url("  https://sub.example.com  ").is_ok());
+        assert!(validate_url("https://example.com:8443/x").is_ok());
+        assert!(validate_url("https://firecrawl.example.com").is_ok());
     }
 
     #[test]
@@ -190,5 +259,39 @@ mod tests {
         assert!(validate_url("https://").is_err());
         assert!(validate_url("https://ejemplo con espacios.com").is_err());
         assert!(validate_url("").is_err());
+    }
+
+    #[test]
+    fn rechaza_hosts_internos_por_nombre() {
+        assert!(validate_url("http://localhost").is_err());
+        assert!(validate_url("http://localhost:8000/x").is_err());
+        assert!(validate_url("http://foo.localhost").is_err());
+        assert!(validate_url("http://nas.local").is_err());
+        assert!(validate_url("https://api.internal").is_err());
+        assert!(validate_url("http://svc.cluster.local").is_err());
+        assert!(validate_url("http://equipo.home.arpa").is_err());
+        // Servicios de la red docker interna (una etiqueta, sin punto).
+        assert!(validate_url("http://firecrawl:3002").is_err());
+        assert!(validate_url("http://mariadb/x").is_err());
+        assert!(validate_url("http://rabbitmq:15672").is_err());
+    }
+
+    #[test]
+    fn rechaza_ips_privadas_y_reservadas() {
+        assert!(validate_url("http://127.0.0.1").is_err());
+        assert!(validate_url("http://10.0.0.5").is_err());
+        assert!(validate_url("http://192.168.1.10").is_err());
+        assert!(validate_url("http://172.16.0.9").is_err());
+        assert!(validate_url("http://169.254.169.254/latest/meta-data").is_err());
+        assert!(validate_url("http://0.0.0.0").is_err());
+        assert!(validate_url("http://100.64.0.1").is_err());
+        assert!(validate_url("http://198.18.0.1").is_err());
+        assert!(validate_url("http://240.1.1.1").is_err());
+        assert!(validate_url("http://[::1]/x").is_err());
+        assert!(validate_url("http://[fe80::1]").is_err());
+        assert!(validate_url("http://[fd00::1]").is_err());
+        // Notaciones decimales no estándar que algunos resolvers interpretan.
+        assert!(validate_url("http://0177.0.0.1").is_err());
+        assert!(validate_url("http://2130706433").is_err());
     }
 }

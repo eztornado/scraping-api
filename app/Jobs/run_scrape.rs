@@ -28,10 +28,15 @@ pub async fn execute(row: &RowMap) -> Result<Value, String> {
     let started = std::time::Instant::now();
 
     let client = firecrawl::client().map_err(|e| e.message.clone())?;
+    // Whitelist por tipo (contrato del README): solo las claves conocidas
+    // llegan al motor y el `formats` por defecto se aplica si el cliente no
+    // envió ninguno — sin esto, claves arbitrarias viajan al motor y un
+    // scrape sin `formats` vuelve sin contenido.
+    let filtered = firecrawl::filter_options(&job_type, Some(&options));
     let (raw_documents, crawl_info) = match job_type.as_str() {
         "scrape" => {
             let doc = client
-                .scrape(&url, &Value::Object(options))
+                .scrape(&url, &filtered)
                 .await
                 .map_err(|e| e.message.clone())?;
             (vec![doc], Value::Null)
@@ -39,14 +44,14 @@ pub async fn execute(row: &RowMap) -> Result<Value, String> {
         "crawl" => {
             let max_docs = config()["worker_max_docs"].as_u64().unwrap_or(500) as usize;
             let (docs, info) = client
-                .crawl(&url, &Value::Object(options), max_docs)
+                .crawl(&url, &filtered, max_docs)
                 .await
                 .map_err(|e| e.message.clone())?;
             (docs, info)
         }
         "map" => {
             let links = client
-                .map(&url, &Value::Object(options))
+                .map(&url, &filtered)
                 .await
                 .map_err(|e| e.message.clone())?;
             (links, Value::Null)

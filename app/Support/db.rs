@@ -10,7 +10,8 @@ use crate::support::response::{ApiError, ApiResult};
 use larust_support::serde_json::{Map, Value};
 use sqlx::mysql::{MySqlArguments, MySqlPool, MySqlPoolOptions, MySqlRow};
 use sqlx::{Column, Row, TypeInfo};
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 static POOL: OnceLock<MySqlPool> = OnceLock::new();
 
@@ -159,18 +160,35 @@ pub async fn ping() -> ApiResult<()> {
     Ok(())
 }
 
+/// Listado de columnas por tabla, CACHEADO por proceso: el esquema propio
+/// (api_keys, scrape_jobs) es fijo y `information_schema.columns` en cada
+/// insert añadía una ida y vuelta a BD a cada POST y creación de clave. La
+/// caché se limpia al reiniciar; `migrate:fresh` recrea el mismo esquema, así
+/// que no necesita invalidación en runtime.
+static COLUMNS_CACHE: OnceLock<Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
+
 async fn columns(table: &str) -> ApiResult<Vec<String>> {
+    let cache = COLUMNS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(cols) = guard.get(table) {
+            return Ok(cols.clone());
+        }
+    }
     let rows = select(
         "SELECT column_name AS name FROM information_schema.columns \
          WHERE table_schema = DATABASE() AND table_name = ? ORDER BY ordinal_position",
         &[json_str(table)],
     )
     .await?;
-    Ok(rows
+    let cols: Vec<String> = rows
         .iter()
         .filter_map(|r| r.values().next())
         .filter_map(|v| v.as_str().map(String::from))
-        .collect())
+        .collect();
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(table.to_string(), cols.clone());
+    }
+    Ok(cols)
 }
 
 // ---------------------------------------------------------------------------

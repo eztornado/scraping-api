@@ -32,6 +32,13 @@ pub fn config() -> Value {
         .parse::<u64>()
         .unwrap_or(1800));
 
+    // Caché de /api/health (segundos). El endpoint es público y cada visita
+    // sin caché cuesta un ping a BD, una sonda al motor y cuatro COUNT(*):
+    // 0 desactiva la caché.
+    c["health_cache_secs"] = json!(env_or("HEALTH_CACHE_SECS", "10")
+        .parse::<u64>()
+        .unwrap_or(10));
+
     // Worker de la cola (scrape_jobs).
     c["worker_poll_secs"] = json!(env_or("WORKER_POLL_SECS", "3").parse::<u64>().unwrap_or(3));
     c["worker_retry_after_secs"] = json!(env_or("WORKER_RETRY_AFTER_SECS", "90")
