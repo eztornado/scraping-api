@@ -1,0 +1,7 @@
+target
+.git
+.env
+storage/logs
+.idea
+.vscode
+*.md
